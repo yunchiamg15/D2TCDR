@@ -11,7 +11,6 @@ import logging
 import time
 from model import create_model_diffu, Att_Diffuse_model
 from trainer import model_train
-from agent.high_hpr_policy import LEARNED
 import pandas as pd
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"
@@ -28,6 +27,8 @@ parser.add_argument('--max_len', type=int, default=8, help='The max length of se
 parser.add_argument('--device', type=str, default='cuda', choices=['cpu', 'cuda'])
 parser.add_argument('--num_gpu', type=int, default=1, help='Number of GPU')
 parser.add_argument('--batch_size', type=int, default=512, help='Batch Size')  
+parser.add_argument('--batch_protocol', choices=['legacy', 'complete'], default='legacy',
+                    help='legacy: preserve original full-batch train/validation; complete: include Target/validation remainders')
 parser.add_argument("--hidden_size", default=128, type=int, help="hidden size of model")
 parser.add_argument('--dropout', type=float, default=0.1, help='Dropout of representation')
 parser.add_argument('--emb_dropout', type=float, default=0.3, help='Dropout of item embedding')
@@ -41,12 +42,13 @@ parser.add_argument('--popular_ratio', type=float, default=0.2, help='Top ratio 
 # ==============================
 # RL Agent Settings
 # ==============================
-parser.add_argument('--method', choices=[
-    'baseline', 'model_b', 'b3_full', 'random_b3',
-    'v3_selection', 'copy_replace', 'four_head', 'four_head_embedding',
-    'four_head_embedding_top10',
-], default=None, help='Training method (default: four_head_embedding)')
-parser.add_argument('--high_hpr_pool_ratio', type=float, default=0.20)
+parser.add_argument('--method', choices=['baseline','model_b','b3_full','random_b3','v3_selection','copy_replace','four_head','strategy_agent','random_strategy','recent_crop'], default='baseline')
+parser.add_argument('--high_hpr_pool_ratio', type=float, default=0.20,
+                    help='Define the pool as the highest-HPR fraction of Tail-next samples')
+parser.add_argument('--high_hpr_threshold', type=float, default=None,
+                    help='Instead use ALL Tail-next samples with HPR strictly above this threshold')
+parser.add_argument('--recent_crop_count', type=int, default=1,
+                    help='A3: remove this many oldest valid items, preserving the recent items')
 parser.add_argument('--preserve_recent', type=int, default=2)
 parser.add_argument('--replacement_topk', type=int, default=10)
 parser.add_argument('--min_cooccurrence', type=int, default=2)
@@ -54,7 +56,8 @@ parser.add_argument('--agent_entropy_coef', type=float, default=0.0)
 parser.add_argument('--agent_enabled', type=int, default=0, choices=[0, 1])
 parser.add_argument('--agent_lr', type=float, default=0.0001)
 parser.add_argument('--agent_hidden', type=int, default=32)
-parser.add_argument('--agent_budget_ratio', type=float, default=0.20)
+parser.add_argument('--agent_budget_ratio', type=float, default=0.20,
+                    help='Legacy random_b3/v3_selection quota; ignored by A1/A2/A3 strategies')
 # ==============================
 # Reward Settings
 # ==============================
@@ -69,6 +72,8 @@ parser.add_argument('--reward_epsilon_popular', type=float, default=0.002)
 parser.add_argument('--reward_baseline_window', type=int, default=50)
 parser.add_argument('--skip_source_pretrain', action='store_true')
 parser.add_argument('--init_source_model', default=None)
+parser.add_argument('--data_root', default='../data', help='Directory containing movie/ and video/')
+parser.add_argument('--output_dir', default=None, help='Checkpoint and augmentation-log directory')
 parser.add_argument('--model_name', default=None)
 parser.add_argument('--reward_reference', default=None,
                     help='JSON from a matching V3_NoAgent run; overrides numeric references')
@@ -86,34 +91,18 @@ parser.add_argument('--eval_interval', type=int, default=5, help='the number of 
 parser.add_argument('--patience', type=int, default=2, help='the number of epoch to wait before early stop')
 parser.add_argument('--description', type=str, default='Diffu_norm_score', help='Model brief introduction')
 args = parser.parse_args()
-if args.method is None:
-    args.method = 'four_head_embedding'
-    args.skip_source_pretrain = True
-    if args.init_source_model is None:
-        args.init_source_model = '/mnt/mira/D2TCDR/src/saved_model/movie_video/traditional_source.pth'
-    if args.reward_reference is None and args.reward_ref_overall is None and args.reward_ref_popular is None:
-        args.reward_reference = str(Path('saved_model') / f'{args.s_dataset}_{args.t_dataset}'
-                                    / 'V3_NoAgent_RES90_target_reward_reference.json')
-    if args.model_name is None:
-        args.model_name = 'HighHPR_FourHeadEmbedding_Logged'
 # --method is authoritative; all learned methods have no Loss Weight Head.
-args.agent_enabled = int(args.method in LEARNED)
+args.agent_enabled = int(args.method in ('v3_selection','copy_replace','four_head','strategy_agent'))
 if args.model_name is None:
-    args.model_name = {
-        'baseline': 'V3_NoAgent_RES90',
-        'model_b': 'HighHPR_ModelB_Full',
-        'b3_full': 'HighHPR_B3_Full',
-        'random_b3': 'HighHPR_RandomB3_Budget20',
-        'v3_selection': 'HighHPR_V3Selection',
-        'copy_replace': 'HighHPR_CopyReplace',
-        'four_head': 'HighHPR_FourHead',
-        'four_head_embedding': 'HighHPR_FourHeadEmbedding',
-        'four_head_embedding_top10': 'HighHPR_FourHeadEmbeddingTop10',
-    }[args.method]
+    args.model_name = dict(baseline='V3_NoAgent_RES90',model_b='HighHPR_ModelB_Full',b3_full='HighHPR_B3_Full',random_b3='HighHPR_RandomB3_Budget20',v3_selection='HighHPR_V3Selection',copy_replace='HighHPR_CopyReplace',four_head='HighHPR_FourHead',strategy_agent='HighHPR_ThreeStrategy',random_strategy='HighHPR_RandomStrategy',recent_crop='HighHPR_RecentCrop')[args.method]
 args.target_seed = args.random_seed + 1
 args.augmentation_seed = args.random_seed + 2000
 if not 0 < args.high_hpr_pool_ratio <= 1:
     parser.error('--high_hpr_pool_ratio must be in (0, 1]')
+if args.high_hpr_threshold is not None and not 0 <= args.high_hpr_threshold < 1:
+    parser.error('--high_hpr_threshold must be in [0, 1)')
+if args.recent_crop_count < 1:
+    parser.error('--recent_crop_count must be positive')
 if args.preserve_recent < 2 or args.replacement_topk < 1 or args.min_cooccurrence < 1:
     parser.error('Invalid replacement settings')
 if args.num_gpu != 1:
@@ -159,11 +148,11 @@ def main(args):
         args.dropout = 0.3
     print(args)
     logger.info(args)
-    path_s_data = '../data/' + args.s_dataset
+    path_s_data = str(Path(args.data_root) / args.s_dataset)
     s_train_path = path_s_data + '/train.df'
     s_val_path = path_s_data + '/val.df'
     s_test_path = path_s_data + '/test.df'
-    path_t_data = '../data/' + args.t_dataset
+    path_t_data = str(Path(args.data_root) / args.t_dataset)
     t_train_path = path_t_data + '/train.df'
     t_val_path = path_t_data + '/val.df'
     t_test_path = path_t_data + '/test.df'
@@ -295,7 +284,7 @@ def main(args):
     # Stage 1: Source Pretraining
     # ==============================
 
-    model_dir = (
+    model_dir = args.output_dir or (
         "./saved_model/"
         + args.s_dataset + "_"
         + args.t_dataset
@@ -351,7 +340,9 @@ def main(args):
         for block in iter(lambda: handle.read(1024 * 1024), b''):
             source_digest.update(block)
     config['source_sha256'] = source_digest.hexdigest()
-    config['protocol'] = 'github_agent_v3_215cba4'
+    args.source_sha256 = source_digest.hexdigest()
+    config['protocol'] = ('github_agent_v3_215cba4' if args.batch_protocol == 'legacy'
+                          else 'high_hpr_three_strategy_v1_all_target_batches')
     digest.update(json.dumps(config,sort_keys=True).encode())
     for data in (t_tra_data, t_reward_data, t_val_data):
         for _, row in data.iterrows():
@@ -360,10 +351,20 @@ def main(args):
                 record.append([int(v) for v in row['negative_samples']])
             digest.update(json.dumps(record,separators=(',',':')).encode())
     args.reward_fingerprint = digest.hexdigest()
+    run_record = dict(method=args.method, batch_protocol=args.batch_protocol,
+                      source_checkpoint=str(Path(source_checkpoint).resolve()),
+                      source_sha256=args.source_sha256, fingerprint=args.reward_fingerprint,
+                      target_train_samples=len(t_tra_data), validation_samples=len(t_val_data),
+                      reward_samples=len(t_reward_data), config=config)
+    run_path = Path(args.target_model_path).with_name(
+        Path(args.target_model_path).stem + '_run_config.json')
+    run_path.write_text(json.dumps(run_record, indent=2), encoding='utf-8')
+    print('BATCH_PROTOCOL:', args.batch_protocol)
+    print('SOURCE_SHA256:', args.source_sha256)
     if args.agent_enabled and args.reward_reference:
         reference = json.loads(Path(args.reward_reference).read_text(encoding='utf-8'))
         if reference.get('method') != 'V3_NoAgent' or reference.get('fingerprint') != args.reward_fingerprint:
-            raise ValueError('Use a matching V3_NoAgent reference; older B3 references use a different protocol')
+            raise ValueError('Reward reference mismatch: use a baseline with the same Source, data, settings and batch_protocol')
         args.reward_ref_overall = reference['metrics']['Overall_HR@10']
         args.reward_ref_popular = reference['metrics']['Popular_HR@10']
 

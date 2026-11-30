@@ -32,8 +32,36 @@ from agent.b3 import (
     augment_selected_b3
 )
 
-from agent.high_hpr_policy import AugmentationController, EMBEDDING_METHODS
+from agent.high_hpr_policy import AugmentationController
 from agent.high_hpr_b3 import build_b3_candidates as build_controller_candidates
+from agent.strategy import ACTION_NAMES, STRATEGY_METHODS, StrategyController
+
+
+def augment_training_batch(controller, batch, epoch, target_embeddings, trailing_rows=None):
+    """Keep the baseline's originals; add one copy of every full-pool sample.
+
+    In legacy mode a shuffled remainder has no original training batch. Eligible
+    rows from that remainder get a decision in the last full batch, which trains
+    their copies only. The original batch contents and update count stay intact.
+    """
+    decision_batch = batch
+    extra_count = 0
+    if trailing_rows is not None and not trailing_rows.empty:
+        extra = trailing_rows[trailing_rows['_row_id'].isin(controller.eligible_ids)]
+        extra_count = len(extra)
+        if extra_count:
+            decision_batch = pd.concat([batch, extra], ignore_index=True)
+    if isinstance(controller, StrategyController):
+        augmented, log_prob, entropy, stats = controller.augment(
+            decision_batch, epoch, target_embeddings=target_embeddings)
+    else:
+        augmented, log_prob, entropy, stats = controller.augment(decision_batch, epoch)
+    if extra_count:
+        copies = augmented.iloc[len(decision_batch):]
+        augmented = pd.concat([batch, copies], ignore_index=True)
+    stats['copies_from_legacy_remainder'] = extra_count
+    return augmented, log_prob, entropy, stats
+
 
 def optimizers(model, args):
     if args.optimizer.lower() == 'adam':
@@ -256,7 +284,14 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
     best_epoch = {'Best_epoch_HR@5': 0, 'Best_epoch_NDCG@5': 0, 'Best_epoch_HR@10': 0, 'Best_epoch_NDCG@10': 0, 'Best_epoch_HR@20': 0, 'Best_epoch_NDCG@20': 0}
     bad_count = 0
     num_rows=train_data.shape[0]
-    num_batches=int(num_rows/args.batch_size)
+    batch_protocol = getattr(args, 'batch_protocol', 'legacy')
+    # legacy preserves the original branch, including its dropped remainder.
+    num_batches = (num_rows // args.batch_size if pretrain_flag or batch_protocol == 'legacy'
+                   else (num_rows + args.batch_size - 1) // args.batch_size)
+    validation_stop = (len(val_data) // args.batch_size * args.batch_size
+                       if batch_protocol == 'legacy' else len(val_data))
+    if num_batches == 0 or validation_stop == 0:
+        raise ValueError('Need at least one training and validation batch for the selected batch_protocol')
     
     # ==============================
     # Agent Initialization
@@ -304,38 +339,35 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
             reward_subset = reward_data.copy()
 
     controller = None
-    target_embedding = None
     if not pretrain_flag and args.method != 'baseline':
         # IDs are assigned before shuffle and never recalculated inside a batch.
         train_data = train_data.copy().reset_index(drop=True)
         train_data['_row_id'] = np.arange(len(train_data))
         train_data['is_augmented'] = 0
-        if args.method in EMBEDDING_METHODS:
-            target_embedding = model_joint.target_embeddings
-        # For the full-catalog version, the graph is used only to annotate logs.
         candidates = build_controller_candidates(train_data, args.min_cooccurrence)
-        controller = AugmentationController(
-            train_data, popular_items, tail_items, candidates, args,
-            embedding_dim=target_embedding.embedding_dim if target_embedding is not None else None,
-        )
+        if args.method in STRATEGY_METHODS:
+            similarities = build_controller_candidates(train_data, min_cooccurrence=1)
+            controller = StrategyController(train_data, popular_items, tail_items, candidates,
+                                            args, similarities=similarities)
+        else:
+            controller = AugmentationController(train_data, popular_items, tail_items, candidates, args)
         agent = controller.policy
         if use_agent:
             best_agent_state = copy.deepcopy(agent.state_dict())
         agent_log_path = str(Path(args.target_model_path).with_name(
             Path(args.target_model_path).stem + '_augmentation.jsonl'))
         with open(agent_log_path, 'w', encoding='utf-8') as handle:
-            metadata = dict(event='start', method=args.method,
+            handle.write(json.dumps(dict(event='start', method=args.method,
+                batch_protocol=batch_protocol,
                 eligibility='high_hpr_tail_next', pool=controller.pool_metadata,
-                selection_ratio_within_pool=args.agent_budget_ratio,
-                fingerprint=getattr(args, 'reward_fingerprint', None),
-                b3_reference_topk=args.replacement_topk,
-                b3_reference_min_cooccurrence=args.min_cooccurrence)
-            if target_embedding is not None:
-                metadata.update(candidate_scoring='embedding',
-                                candidate_scope='full_catalog' if controller.catalog is not None else 'b3_topk')
-                if controller.catalog is not None:
-                    metadata['candidate_catalog_size'] = len(controller.catalog)
-            handle.write(json.dumps(metadata) + '\n')
+                selection_ratio_within_pool=1.0
+                    if args.method in STRATEGY_METHODS | {'model_b', 'b3_full'}
+                    else args.agent_budget_ratio,
+                actions=list(ACTION_NAMES) if args.method in STRATEGY_METHODS else None,
+                state=['history_embedding_pop_position_GRU', 'ReplaceRel', 'EarlyRecentRel']
+                    if args.method == 'strategy_agent' else None,
+                recent_crop_count=getattr(args, 'recent_crop_count', None),
+                fingerprint=getattr(args, 'reward_fingerprint', None))) + '\n')
         print('HIGH_HPR_POOL:', {k:v for k,v in controller.pool_metadata.items() if k != 'eligible_ids'})
 
     for epoch_temp in range(epochs):
@@ -346,6 +378,11 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
             random_state=args.random_seed + epoch_temp
         ).reset_index(drop=True)
         flag_update = 0
+        strategy_seen_ids = set()
+        strategy_totals = dict(decisions=0, copies=0, replaced=0, cropped=0, full_copies=0,
+                               replacement_fallbacks=0, crop_fallbacks=0,
+                               copies_from_legacy_remainder=0)
+        strategy_actions = dict.fromkeys(ACTION_NAMES, 0)
         for j in range(num_batches):
             # ==============================
             # Step 1: Load Original Batch
@@ -361,10 +398,22 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
             augmentation_stats = None
             policy_entropy = None
             if controller is not None:
-                batch_df, joint_log_prob, policy_entropy, augmentation_stats = controller.augment(
-                    batch_df, epoch_temp,
-                    item_embeddings=target_embedding.weight if target_embedding is not None else None,
-                )
+                trailing_rows = None
+                if (batch_protocol == 'legacy' and j == num_batches - 1
+                        and args.method in STRATEGY_METHODS | {'model_b', 'b3_full'}):
+                    trailing_rows = epoch_train_data.iloc[num_batches * args.batch_size:]
+                batch_df, joint_log_prob, policy_entropy, augmentation_stats = augment_training_batch(
+                    controller, batch_df, epoch_temp, model_joint.target_embeddings,
+                    trailing_rows=trailing_rows)
+                if args.method in STRATEGY_METHODS:
+                    for key in strategy_totals:
+                        strategy_totals[key] += augmentation_stats[key]
+                    for key in strategy_actions:
+                        strategy_actions[key] += augmentation_stats['action_counts'][key]
+                    ids = augmentation_stats['selected_ids']
+                    if strategy_seen_ids.intersection(ids) or len(set(ids)) != len(ids):
+                        raise RuntimeError('An eligible sample was augmented twice in one epoch')
+                    strategy_seen_ids.update(ids)
 
             # ==============================
             # Step 3: Build Tensors
@@ -429,7 +478,7 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
             # Step 6: Recommendation Loss
             # ==============================
 
-            # Ordinary recommendation CE over originals plus B3 copies.
+            # Ordinary recommendation CE over originals plus augmentation copies.
             loss_diffu_value = model_joint.loss_diffu_ce(
                 diffu_rep, target, pretrain_flag)
 
@@ -480,6 +529,18 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
                     handle.write(json.dumps(dict(epoch=epoch_temp, batch=j,
                         augmentation=augmentation_stats, update=update)) + '\n')
 
+        if controller is not None and args.method in STRATEGY_METHODS:
+            if strategy_seen_ids != controller.eligible_ids:
+                raise RuntimeError('Some eligible samples did not receive a strategy decision')
+            summary = dict(event='epoch_summary', epoch=epoch_temp, pool_size=len(controller.eligible_ids),
+                           batch_protocol=batch_protocol,
+                           original_samples_trained=min(num_rows, num_batches * args.batch_size),
+                           training_updates=num_batches, validation_samples_evaluated=validation_stop,
+                           action_counts=strategy_actions, **strategy_totals)
+            print('STRATEGY_EPOCH:', summary)
+            logger.info('STRATEGY_EPOCH: %s', summary)
+            with open(agent_log_path, 'a', encoding='utf-8') as handle:
+                handle.write(json.dumps(summary) + '\n')
         print('Epoch: {}'.format(epoch_temp))
         logger.info('Epoch: {}'.format(epoch_temp))
         lr_scheduler.step()
@@ -494,8 +555,11 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
             with torch.no_grad():
                 metrics_dict = {'HR@5': [], 'NDCG@5': [], 'HR@10': [], 'NDCG@10': [], 'HR@20': [], 'NDCG@20': []}
                 # metrics_dict_mean = {}
-                for j in range(int(val_data.shape[0]/args.batch_size)):
-                    batch = val_data[j * args.batch_size: (j + 1)* args.batch_size].to_dict()
+                validation_sizes = []
+                for start in range(0, validation_stop, args.batch_size):
+                    val_batch = val_data.iloc[start:start + args.batch_size]
+                    validation_sizes.append(len(val_batch))
+                    batch = val_batch.to_dict()
                     seq = list(batch['seq'].values())
                     target=list(batch['next'].values())
                     seq = torch.LongTensor(seq)
@@ -505,7 +569,7 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
                     scores_rec, rep_diffu, _, _, _, _ , _ = model_joint(seq, target, None, pretrain_flag, args, epoch_temp, train_flag=False)
                     scores_rec_diffu = model_joint.diffu_rep_pre(rep_diffu, pretrain_flag)    ### inner_production
                     output = torch.full_like(scores_rec_diffu, -100.0)
-                    row_indices = torch.arange(args.batch_size).unsqueeze(1)
+                    row_indices = torch.arange(len(val_batch), device=device).unsqueeze(1)
                     negative_samples = list(batch['negative_samples'].values())
                     output[row_indices, negative_samples] = scores_rec_diffu[row_indices, negative_samples]
                     scores_rec_diffu = output
@@ -521,7 +585,8 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
             for key_temp, values_temp in metrics_dict.items():
 
                 values_mean = round(
-                    np.mean(values_temp) * 100,
+                    (np.mean(values_temp) if batch_protocol == 'legacy'
+                     else np.average(values_temp, weights=validation_sizes)) * 100,
                     4
                 )
 
@@ -543,7 +608,8 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
             # ==============================
 
             current_ndcg10 = (
-                np.mean(metrics_dict["NDCG@10"])
+                (np.mean(metrics_dict["NDCG@10"]) if batch_protocol == 'legacy'
+                 else np.average(metrics_dict["NDCG@10"], weights=validation_sizes))
                 * 100
             )
 
@@ -606,12 +672,7 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
 
         import os
 
-        model_dir = (
-            "./saved_model/"
-            + args.s_dataset
-            + "_"
-            + args.t_dataset
-        )
+        model_dir = str(Path(args.target_model_path).parent)
 
         os.makedirs(
             model_dir,
@@ -653,6 +714,8 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
             Path(args.target_model_path).stem + '_reward_reference.json'))
         Path(reference_path).write_text(json.dumps(dict(
             method='V3_NoAgent' if args.method == 'baseline' else args.method,
+            batch_protocol=batch_protocol,
+            source_sha256=getattr(args, 'source_sha256', None),
             fingerprint=getattr(args, 'reward_fingerprint', None),
             metrics=reward_metrics), indent=2), encoding='utf-8')
         print('Reward reference saved:', reference_path)
