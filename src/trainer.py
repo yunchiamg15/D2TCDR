@@ -35,6 +35,10 @@ from agent.b3 import (
 from agent.high_hpr_policy import AugmentationController
 from agent.high_hpr_b3 import build_b3_candidates as build_controller_candidates
 from agent.strategy import ACTION_NAMES, STRATEGY_METHODS, StrategyController
+from agent.factor import FactorController
+from agent.factor_config import FACTOR_METHODS, factor_settings
+
+SAMPLE_STRATEGY_METHODS = STRATEGY_METHODS | FACTOR_METHODS
 
 
 def augment_training_batch(controller, batch, epoch, target_embeddings, trailing_rows=None):
@@ -270,7 +274,7 @@ def hrs_and_ndcgs_k(scores, labels, ks):
         metrics['NDCG@%d' % k] = ndcg_temp
     return metrics  
 
-def model_train(train_data, val_data, test_data, con_data, model_joint, args, logger, pretrain_flag, reward_data=None):
+def model_train(train_data, val_data, test_data, con_data, model_joint, args, logger, pretrain_flag, reward_data=None, pretrained_relations=None):
     epochs = args.epochs
     device = args.device
     metric_ks = args.metric_ks
@@ -345,7 +349,11 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
         train_data['_row_id'] = np.arange(len(train_data))
         train_data['is_augmented'] = 0
         candidates = build_controller_candidates(train_data, args.min_cooccurrence)
-        if args.method in STRATEGY_METHODS:
+        if args.method in FACTOR_METHODS:
+            similarities = build_controller_candidates(train_data, min_cooccurrence=1)
+            controller = FactorController(train_data, popular_items, tail_items, candidates,
+                                          args, similarities=similarities, pretrained_relations=pretrained_relations)
+        elif args.method in STRATEGY_METHODS:
             similarities = build_controller_candidates(train_data, min_cooccurrence=1)
             controller = StrategyController(train_data, popular_items, tail_items, candidates,
                                             args, similarities=similarities)
@@ -354,6 +362,12 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
         agent = controller.policy
         if use_agent:
             best_agent_state = copy.deepcopy(agent.state_dict())
+            if args.method in FACTOR_METHODS:
+                torch.save(best_agent_state, str(Path(args.target_model_path).with_name(
+                    Path(args.target_model_path).stem + '_policy_initial.pth')))
+        if args.method in FACTOR_METHODS and pretrained_relations is not None:
+            pretrained_relations.save(str(Path(args.target_model_path).with_name(
+                Path(args.target_model_path).stem + '_pretrained_items.pth')))
         agent_log_path = str(Path(args.target_model_path).with_name(
             Path(args.target_model_path).stem + '_augmentation.jsonl'))
         with open(agent_log_path, 'w', encoding='utf-8') as handle:
@@ -361,11 +375,15 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
                 batch_protocol=batch_protocol,
                 eligibility='high_hpr_tail_next', pool=controller.pool_metadata,
                 selection_ratio_within_pool=1.0
-                    if args.method in STRATEGY_METHODS | {'model_b', 'b3_full'}
+                    if args.method in SAMPLE_STRATEGY_METHODS | {'model_b', 'b3_full'}
                     else args.agent_budget_ratio,
-                actions=list(ACTION_NAMES) if args.method in STRATEGY_METHODS else None,
-                state=['history_embedding_pop_position_GRU', 'ReplaceRel', 'EarlyRecentRel']
+                actions=['replace'] if args.method in FACTOR_METHODS
+                    else list(ACTION_NAMES) if args.method in STRATEGY_METHODS else None,
+                state=controller.state_names if args.method in FACTOR_METHODS else
+                    ['history_embedding_pop_position_GRU', 'ReplaceRel', 'EarlyRecentRel']
                     if args.method == 'strategy_agent' else None,
+                factor_settings=factor_settings(args) if args.method in FACTOR_METHODS else None,
+                pretrained_relations=pretrained_relations.metadata if pretrained_relations is not None else None,
                 recent_crop_count=getattr(args, 'recent_crop_count', None),
                 fingerprint=getattr(args, 'reward_fingerprint', None))) + '\n')
         print('HIGH_HPR_POOL:', {k:v for k,v in controller.pool_metadata.items() if k != 'eligible_ids'})
@@ -382,7 +400,8 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
         strategy_totals = dict(decisions=0, copies=0, replaced=0, cropped=0, full_copies=0,
                                replacement_fallbacks=0, crop_fallbacks=0,
                                copies_from_legacy_remainder=0)
-        strategy_actions = dict.fromkeys(ACTION_NAMES, 0)
+        strategy_actions = dict.fromkeys(controller.action_names if isinstance(controller, FactorController)
+                                        else ACTION_NAMES, 0)
         for j in range(num_batches):
             # ==============================
             # Step 1: Load Original Batch
@@ -400,12 +419,12 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
             if controller is not None:
                 trailing_rows = None
                 if (batch_protocol == 'legacy' and j == num_batches - 1
-                        and args.method in STRATEGY_METHODS | {'model_b', 'b3_full'}):
+                        and args.method in SAMPLE_STRATEGY_METHODS | {'model_b', 'b3_full'}):
                     trailing_rows = epoch_train_data.iloc[num_batches * args.batch_size:]
                 batch_df, joint_log_prob, policy_entropy, augmentation_stats = augment_training_batch(
                     controller, batch_df, epoch_temp, model_joint.target_embeddings,
                     trailing_rows=trailing_rows)
-                if args.method in STRATEGY_METHODS:
+                if args.method in SAMPLE_STRATEGY_METHODS:
                     for key in strategy_totals:
                         strategy_totals[key] += augmentation_stats[key]
                     for key in strategy_actions:
@@ -529,7 +548,7 @@ def model_train(train_data, val_data, test_data, con_data, model_joint, args, lo
                     handle.write(json.dumps(dict(epoch=epoch_temp, batch=j,
                         augmentation=augmentation_stats, update=update)) + '\n')
 
-        if controller is not None and args.method in STRATEGY_METHODS:
+        if controller is not None and args.method in SAMPLE_STRATEGY_METHODS:
             if strategy_seen_ids != controller.eligible_ids:
                 raise RuntimeError('Some eligible samples did not receive a strategy decision')
             summary = dict(event='epoch_summary', epoch=epoch_temp, pool_size=len(controller.eligible_ids),

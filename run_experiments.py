@@ -5,6 +5,9 @@ import shlex
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'src'))
+from agent.factor_config import FACTOR_METHODS, FACTOR_LEARNED, add_factor_arguments
+
 
 def main():
     root = Path(__file__).resolve().parent
@@ -14,7 +17,7 @@ def main():
     parser.add_argument('--output_dir', type=Path, default=root / 'outputs' / 'three_strategy_legacy')
     parser.add_argument('--methods', nargs='+', default=['baseline', 'strategy_agent'],
                         choices=['baseline', 'model_b', 'b3_full', 'recent_crop',
-                                 'random_strategy', 'strategy_agent'])
+                                 'random_strategy', 'strategy_agent'] + sorted(FACTOR_METHODS))
     parser.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
     parser.add_argument('--random_seed', type=int, default=1997)
     parser.add_argument('--reward_eval_samples', type=int, default=1024)
@@ -25,6 +28,10 @@ def main():
     parser.add_argument('--batch_size', type=int, default=512)
     parser.add_argument('--batch_protocol', choices=['legacy', 'complete'], default='legacy')
     parser.add_argument('--agent_entropy_coef', type=float, default=0.)
+    parser.add_argument('--reward_reference', type=Path, default=None,
+                        help='Reuse a matching legacy baseline JSON from another output directory')
+    parser.add_argument('--agent_lr', type=float, default=.0001)
+    add_factor_arguments(parser)
     args = parser.parse_args()
     source = args.init_source_model.resolve()
     if not source.is_file():
@@ -36,7 +43,7 @@ def main():
               '--output_dir', str(output), '--log_file', str(output / 'logs') + '/',
               '--device', args.device, '--batch_protocol', args.batch_protocol]
     for name in ('random_seed', 'reward_eval_samples', 'high_hpr_pool_ratio',
-                 'recent_crop_count', 'epochs', 'batch_size', 'agent_entropy_coef'):
+                 'recent_crop_count', 'epochs', 'batch_size', 'agent_entropy_coef', 'agent_lr'):
         common += ['--' + name, str(getattr(args, name))]
     if args.high_hpr_threshold is not None:
         common += ['--high_hpr_threshold', str(args.high_hpr_threshold)]
@@ -45,10 +52,13 @@ def main():
     if 'baseline' in methods:
         methods.remove('baseline')
         methods.insert(0, 'baseline')
-    reference = output / 'V3_NoAgent_RES90_target_reward_reference.json'
+    reference = (args.reward_reference.resolve() if args.reward_reference is not None
+                 else output / 'V3_NoAgent_RES90_target_reward_reference.json')
     for method in methods:
         command = common + ['--method', method]
-        if method == 'strategy_agent':
+        if method in FACTOR_METHODS:
+            command += ['--candidate_temperature', str(args.candidate_temperature)]
+        if method == 'strategy_agent' or method in FACTOR_LEARNED:
             if not reference.is_file():
                 parser.error('Run baseline first to create: ' + str(reference))
             command += ['--reward_reference', str(reference)]

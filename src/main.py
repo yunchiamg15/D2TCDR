@@ -11,6 +11,9 @@ import logging
 import time
 from model import create_model_diffu, Att_Diffuse_model
 from trainer import model_train
+from agent.factor_config import (FACTOR_METHODS, FACTOR_LEARNED, FACTOR_MODEL_NAMES,
+                                add_factor_arguments, validate_factor_arguments, factor_settings)
+from agent.pretrained_relations import get_pretrained_relations
 import pandas as pd
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"
@@ -42,7 +45,7 @@ parser.add_argument('--popular_ratio', type=float, default=0.2, help='Top ratio 
 # ==============================
 # RL Agent Settings
 # ==============================
-parser.add_argument('--method', choices=['baseline','model_b','b3_full','random_b3','v3_selection','copy_replace','four_head','strategy_agent','random_strategy','recent_crop'], default='baseline')
+parser.add_argument('--method', choices=['baseline','model_b','b3_full','random_b3','v3_selection','copy_replace','four_head','strategy_agent','random_strategy','recent_crop'] + sorted(FACTOR_METHODS), default='baseline')
 parser.add_argument('--high_hpr_pool_ratio', type=float, default=0.20,
                     help='Define the pool as the highest-HPR fraction of Tail-next samples')
 parser.add_argument('--high_hpr_threshold', type=float, default=None,
@@ -56,8 +59,9 @@ parser.add_argument('--agent_entropy_coef', type=float, default=0.0)
 parser.add_argument('--agent_enabled', type=int, default=0, choices=[0, 1])
 parser.add_argument('--agent_lr', type=float, default=0.0001)
 parser.add_argument('--agent_hidden', type=int, default=32)
+add_factor_arguments(parser)
 parser.add_argument('--agent_budget_ratio', type=float, default=0.20,
-                    help='Legacy random_b3/v3_selection quota; ignored by A1/A2/A3 strategies')
+                    help='Legacy random_b3/v3_selection quota; ignored by three-strategy and factor methods')
 # ==============================
 # Reward Settings
 # ==============================
@@ -92,9 +96,14 @@ parser.add_argument('--patience', type=int, default=2, help='the number of epoch
 parser.add_argument('--description', type=str, default='Diffu_norm_score', help='Model brief introduction')
 args = parser.parse_args()
 # --method is authoritative; all learned methods have no Loss Weight Head.
-args.agent_enabled = int(args.method in ('v3_selection','copy_replace','four_head','strategy_agent'))
+args.agent_enabled = int(args.method in {'v3_selection','copy_replace','four_head','strategy_agent'} | FACTOR_LEARNED)
+try:
+    validate_factor_arguments(args)
+except ValueError as error:
+    parser.error(str(error))
 if args.model_name is None:
-    args.model_name = dict(baseline='V3_NoAgent_RES90',model_b='HighHPR_ModelB_Full',b3_full='HighHPR_B3_Full',random_b3='HighHPR_RandomB3_Budget20',v3_selection='HighHPR_V3Selection',copy_replace='HighHPR_CopyReplace',four_head='HighHPR_FourHead',strategy_agent='HighHPR_ThreeStrategy',random_strategy='HighHPR_RandomStrategy',recent_crop='HighHPR_RecentCrop')[args.method]
+    args.model_name = (FACTOR_MODEL_NAMES[args.method] if args.method in FACTOR_METHODS else
+        dict(baseline='V3_NoAgent_RES90',model_b='HighHPR_ModelB_Full',b3_full='HighHPR_B3_Full',random_b3='HighHPR_RandomB3_Budget20',v3_selection='HighHPR_V3Selection',copy_replace='HighHPR_CopyReplace',four_head='HighHPR_FourHead',strategy_agent='HighHPR_ThreeStrategy',random_strategy='HighHPR_RandomStrategy',recent_crop='HighHPR_RecentCrop')[args.method])
 args.target_seed = args.random_seed + 1
 args.augmentation_seed = args.random_seed + 2000
 if not 0 < args.high_hpr_pool_ratio <= 1:
@@ -356,6 +365,8 @@ def main(args):
                       source_sha256=args.source_sha256, fingerprint=args.reward_fingerprint,
                       target_train_samples=len(t_tra_data), validation_samples=len(t_val_data),
                       reward_samples=len(t_reward_data), config=config)
+    if args.method in FACTOR_METHODS:
+        run_record['factor_settings'] = factor_settings(args)
     run_path = Path(args.target_model_path).with_name(
         Path(args.target_model_path).stem + '_run_config.json')
     run_path.write_text(json.dumps(run_record, indent=2), encoding='utf-8')
@@ -367,6 +378,14 @@ def main(args):
             raise ValueError('Reward reference mismatch: use a baseline with the same Source, data, settings and batch_protocol')
         args.reward_ref_overall = reference['metrics']['Overall_HR@10']
         args.reward_ref_popular = reference['metrics']['Popular_HR@10']
+
+    pretrained_relations = None
+    if args.method in FACTOR_METHODS and args.method != 'factor_agent_no_source':
+        print('Preparing frozen Source-pretrained Target item relations...', flush=True)
+        pretrained_relations = get_pretrained_relations(rec_diffu_joint_model.state_dict(), args)
+        run_record['pretrained_relations'] = pretrained_relations.metadata
+        run_path.write_text(json.dumps(run_record, indent=2), encoding='utf-8')
+        print('PRETRAINED_RELATIONS:', pretrained_relations.metadata, flush=True)
 
     args.item_num = target_item_num
     args.eval_interval = 1
@@ -384,7 +403,8 @@ def main(args):
         args,
         logger,
         pretrain_flag,
-        reward_data=t_reward_data
+        reward_data=t_reward_data,
+        pretrained_relations=pretrained_relations
     )
 
     target_model_path = args.target_model_path
